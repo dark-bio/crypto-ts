@@ -6,7 +6,8 @@ on:
   pull_request:
     branches: [ "main" ]
   schedule:
-    - cron: "0 3 * * *"
+    - cron: "17 19 * * *"
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,16 +21,291 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: '26'
 
-      - name: Check npm dependencies against the GitHub advisory database
-        run: npm audit
+      # cargo audit only reads Cargo.lock, so fail if the lock file is stale
+      - name: Check that Cargo.lock matches the manifest
+        run: cargo metadata --manifest-path crates/wasm/Cargo.toml --locked --format-version 1 > /dev/null
+
+      - &npm-lock
+        name: Check that package-lock.json matches package.json
+        run: |
+          # npm ci --dry-run checks the tree, not the lockfile's manifest copy
+          # or missing package versions, so verify both directly
+          jq -es '
+            def manifest: {name, version} +
+              ({dependencies, devDependencies, optionalDependencies, peerDependencies, peerDependenciesMeta}
+               | with_entries(.value //= {}));
+            (.[0] | manifest) == (.[1].packages[""] | manifest) and
+              all(.[1].packages | to_entries[] | select(.key != "" and .value.link != true);
+                (.value.version | type == "string" and length > 0) or error("Missing version for " + .key))
+          ' package.json package-lock.json > /dev/null
+          npm ci --dry-run --ignore-scripts --no-audit > /dev/null
 
       - name: Install cargo-audit
-        run: cargo install cargo-audit
+        run: cargo install --locked cargo-audit
 
       - name: Check Rust dependencies against the RustSec advisory database
-        run: cargo audit --file crates/wasm/Cargo.lock
+        run: |
+          # Save the audit report and exit code without aborting on advisories
+          report="$RUNNER_TEMP/audit.json"
+          status=0
+          cargo audit --file crates/wasm/Cargo.lock --json > "$report" || status=$?
+
+          # Extract unique advisory IDs and check the report against the exit
+          # code so a broken run cannot pass as a clean audit
+          if ! advisories=$(jq -ces --argjson status "$status" '
+            select(length == 1) | .[0].vulnerabilities
+            | select((.list | type) == "array" and .count == (.list | length))
+            | select(.found == (.count > 0) and $status == (if .found then 1 else 0 end))
+            | [.list[].advisory.id]
+            | select(all(.[]; test("\\ARUSTSEC-[0-9]{4}-[0-9]{4}\\z")))
+            | unique
+          ' "$report"); then
+            echo "::error::cargo audit did not produce a valid report (exit $status)"
+            exit 1
+          fi
+
+          # Annotate vulnerabilities as errors and other findings (unmaintained,
+          # unsound, yanked) as warnings, then save the Rust IDs for merging
+          jq -r '
+            def escape: gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A");
+            (.vulnerabilities.list[] |
+              "\(.advisory.id) \(.package.name) \(.package.version): \(.advisory.title)" | "::error::" + escape),
+            ((.warnings // {})[][] |
+              "\(.kind): \(.package.name) \(.package.version)" +
+              (if .advisory then " (\(.advisory.id): \(.advisory.title))" else "" end) | "::warning::" + escape)
+          ' "$report"
+          printf '%s\n' "$advisories" > "$RUNNER_TEMP/cargo-advisories.json"
+
+      - name: Check npm dependencies against the GitHub advisory database
+        run: |
+          # Save the audit report and exit code without aborting on advisories
+          report="$RUNNER_TEMP/npm-audit.json"
+          status=0
+          npm audit --audit-level=info --json > "$report" || status=$?
+
+          # Extract unique GHSA IDs from the advisory URLs and check the report
+          # against the exit code so a broken run cannot pass as a clean audit
+          if ! advisories=$(jq -ces --argjson status "$status" '
+            select(length == 1) | .[0] | select(.auditReportVersion == 2 and .error == null)
+            | .metadata.vulnerabilities.total as $count | .vulnerabilities
+            | select(type == "object" and length == $count)
+            | select($status == (if $count > 0 then 1 else 0 end))
+            | select(all(.[]; (.via | type == "array" and length > 0)))
+            | . as $packages | select(all(.[].via[] | strings; . as $name | $packages | has($name)))
+            | [.[].via[] | select(type != "string") | .url]
+            | select((length > 0) == ($count > 0))
+            | select(all(.[]; test("\\Ahttps://github\\.com/advisories/GHSA(-[23456789cfghjmpqrvwx]{4}){3}\\z")))
+            | map(split("/")[-1]) | unique
+          ' "$report"); then
+            echo "::error::npm audit did not produce a valid report (exit $status)"
+            exit 1
+          fi
+
+          # Annotate each vulnerable package, including indirect findings
+          jq -r '
+            def escape: gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A");
+            .vulnerabilities[] | "\(.name) \(.range): " +
+              (.via | map(if type == "string" then . else "\(.url | split("/")[-1]) \(.title)" end) | join(", "))
+            | "::error::" + escape
+          ' "$report"
+
+          # Merge the npm and Rust advisory IDs into advisories.json
+          jq --argjson npm "$advisories" '. + $npm | unique' "$RUNNER_TEMP/cargo-advisories.json" > advisories.json
+
+      # Upload before failing so the advisory list is still recorded on failure
+      - name: Upload advisory IDs
+        uses: actions/upload-artifact@v7
+        with:
+          name: advisories
+          path: advisories.json
+          if-no-files-found: error
+
+      - name: Fail on advisories
+        run: jq -e 'length == 0' advisories.json > /dev/null
+
+  updates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+
+      # Fail if Cargo.lock is stale, and keep its packages for the dry run
+      - name: Check that Cargo.lock matches the manifest
+        run: cargo metadata --manifest-path crates/wasm/Cargo.toml --locked --all-features --format-version 1 > "$RUNNER_TEMP/cargo-metadata.json"
+
+      - *npm-lock
+
+      - name: List the changes cargo update would make
+        working-directory: crates/wasm
+        shell: bash # enables pipefail so pipeline failures stop the step
+        run: |
+          # Older Cargo versions silently ignore the waiting period in
+          # .cargo/config.toml and would report updates that are too recent
+          version=$(cargo --version)
+          if [[ ! $version =~ ^cargo\ 1\.([0-9]+)\. ]] || (( BASH_REMATCH[1] < 100 )); then
+            echo "::error::Cargo 1.100 or later is required (found $version)"
+            exit 1
+          fi
+
+          # Update only third-party registry crates so darkbio-* stays locked.
+          # Right after a release, Cargo would reject it as too recent.
+          plan="$RUNNER_TEMP/cargo-update"
+          jq -r '
+            .packages[] | select(.source | strings | test("^(registry|sparse)\\+"))
+            | select(.name | startswith("darkbio-") | not) | "-p", "\(.name)@\(.version)"
+          ' "$RUNNER_TEMP/cargo-metadata.json" | xargs -r cargo update --dry-run --color never 2>&1 | tee "$plan"
+
+          # Cargo prints "Updating" or "Downgrading" only when one version of a
+          # crate changes. When multiple versions change at once, Cargo prints
+          # "Removing" and "Adding" instead, so dry-run each removed version.
+          awk '$1 == "Adding" { added[$2] = 1 }
+               $1 == "Removing" { removed[$2 " " $3] = $2 }
+               END { for (pkg in removed) if (removed[pkg] in added) print pkg }' "$plan" |
+          while read -r name from; do
+            [[ $name != darkbio-* ]] || continue
+            cargo update --dry-run --color never -p "$name@${from#v}" 2>&1 | tee "$RUNNER_TEMP/package-update"
+            awk -v name="$name" -v from="$from" '$1 ~ /^(Updating|Downgrading)$/ && $2 == name && $3 == from' \
+              "$RUNNER_TEMP/package-update" >> "$plan"
+          done
+
+          # Convert each "Updating" or "Downgrading" line into an entry (Cargo
+          # downgrades yanked versions and versions within the waiting period).
+          # Skip darkbio-* crates, which are updated on release without waiting.
+          # Lines may end with a trailing note such as "(available: v2.0.0)".
+          pattern='^[[:space:]]*(Updating|Downgrading) ([^ ]+) v([^ ]+) -> v([^ ]+)( \(.*\))?$'
+          version_pattern='^[0-9][0-9A-Za-z.+_-]*$'
+          while IFS= read -r line; do
+            [[ $line =~ $pattern ]] || continue
+            name=${BASH_REMATCH[2]} from=${BASH_REMATCH[3]} to=${BASH_REMATCH[4]}
+            [[ $name != darkbio-* ]] || continue
+            if [[ ! $name =~ ^[0-9A-Za-z][0-9A-Za-z_-]{0,213}$ || ! $from =~ $version_pattern || ! $to =~ $version_pattern ]]; then
+              echo "::error::Unexpected update line from Cargo" >&2
+              exit 1
+            fi
+
+            # Look up the target version's publish time in the crates.io sparse
+            # index, where the path depends on the crate name's length and prefix
+            key=$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')
+            case ${#key} in
+              1|2) prefix=${#key} ;;
+              3)   prefix=3/${key:0:1} ;;
+              *)   prefix=${key:0:2}/${key:2:2} ;;
+            esac
+            curl -fsSL --retry 3 "https://index.crates.io/$prefix/$key" | jq -ces --arg name "$name" --arg from "$from" --arg to "$to" '
+              map(select(.vers == $to)) | select(length == 1) | .[0].pubtime | select(fromdateiso8601)
+              | {ecosystem: "cargo", name: $name, from: $from, to: $to, published: .}
+            ' || { echo "::error::Could not read the publish time of $name $to" >&2; exit 1; }
+          done < "$plan" > "$RUNNER_TEMP/updates.jsonl"
+
+      - name: List the changes npm update would make
+        shell: bash # enables pipefail so pipeline failures stop the step
+        run: |
+          # npm before 11.10 silently ignores min-release-age in .npmrc and
+          # would report updates that are too recent
+          version=$(npm --version)
+          if [[ ! $version =~ ^([0-9]+)\.([0-9]+)\. ]] || (( BASH_REMATCH[1] < 11 || (BASH_REMATCH[1] == 11 && BASH_REMATCH[2] < 10) )); then
+            echo "::error::npm 11.10 or later is required (found $version)"
+            exit 1
+          fi
+
+          # Update a copy and diff the lockfiles, since npm's dry run misses
+          # changes to packages for other platforms
+          plan=$(mktemp -d)
+          cp .npmrc package.json package-lock.json "$plan/"
+          (
+            cd "$plan"
+            npm update --package-lock-only --ignore-scripts --no-audit
+            npm ci --dry-run --ignore-scripts --no-audit > /dev/null
+          )
+
+          # Diff the lockfiles, verify publish times against the 3-day waiting
+          # period, and write eligible npm updates to npm-updates.jsonl
+          node - "$plan/package-lock.json" "$(command -v npm)" > "$plan/npm-updates.jsonl" <<'JS'
+          const {execFileSync} = require('node:child_process');
+          const {readFileSync, realpathSync} = require('node:fs');
+          const {createRequire} = require('node:module');
+          const semver = createRequire(realpathSync(process.argv[3]))('semver');
+          const cutoff = Date.now() - 3 * 86_400_000;
+          const timestamp = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
+
+          // Group installed paths by package name, including npm aliases
+          function packages(file) {
+            const entries = Object.entries(JSON.parse(readFileSync(file)).packages)
+              .filter(([path, pkg]) => path && pkg.link !== true);
+            for (const [path, {version}] of entries) {
+              if (typeof version !== 'string' || !version.length) throw new Error(`Missing version for ${path}`);
+            }
+            return Map.groupBy(entries, ([path, pkg]) =>
+              pkg.name ?? path.split('node_modules/').at(-1));
+          }
+          const before = packages('package-lock.json');
+          for (const [name, planned] of packages(process.argv[2])) {
+            const entries = before.get(name) ?? [];
+            const after = new Map(planned);
+            const changes = [];
+            const removed = [];
+
+            // Compare versions for paths that stayed in place
+            for (const [path, {version: from}] of entries) {
+              if (after.has(path)) {
+                const {version: to} = after.get(path);
+                if (from !== to) changes.push([from, to]);
+                after.delete(path);
+              } else {
+                removed.push(from);
+              }
+            }
+
+            // Cancel same-version moves, then pair the rest in version order
+            const added = Array.from(after.values(), pkg => pkg.version);
+            const unmatched = [];
+            for (const from of removed) {
+              const i = added.indexOf(from);
+              if (i < 0) unmatched.push(from);
+              else added.splice(i, 1);
+            }
+            unmatched.sort(semver.compare);
+            added.sort(semver.compare);
+            for (let i = 0; i < Math.min(unmatched.length, added.length); i++) {
+              changes.push([unmatched[i], added[i]]);
+            }
+
+            // Check newly added versions as well as paired update targets
+            const locked = new Set(entries.map(([, pkg]) => pkg.version));
+            const targets = new Set(changes.map(([, to]) => to));
+            for (const [, {version}] of planned) {
+              if (!locked.has(version)) targets.add(version);
+            }
+            if (!targets.size) continue;
+            const times = JSON.parse(execFileSync('npm', ['view', '--json', '--', name, 'time'], {maxBuffer: Infinity}));
+            for (const to of targets) {
+              const published = times[to];
+              if (typeof published !== 'string' || !timestamp.test(published) || !(Date.parse(published) <= cutoff)) {
+                throw new Error(`Invalid or too recent publish time for ${name} ${to}: ${published}`);
+              }
+            }
+            if (name.startsWith('@darkbio/')) continue;
+            for (const [from, to] of changes) {
+              console.log(JSON.stringify({ecosystem: 'npm', name, from, to, published: times[to]}));
+            }
+          }
+          JS
+
+          # Merge and deduplicate Cargo and npm updates
+          jq -s 'unique_by(.ecosystem, .name, .from, .to)' "$RUNNER_TEMP/updates.jsonl" "$plan/npm-updates.jsonl" > updates.json
+
+      - name: Upload update list
+        uses: actions/upload-artifact@v7
+        with:
+          name: updates
+          path: updates.json
+          if-no-files-found: error
 
   licenses:
     runs-on: ubuntu-latest
@@ -39,7 +315,7 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: '26'
           cache: 'npm'
 
       - name: Install dependencies

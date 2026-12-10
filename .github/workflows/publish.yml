@@ -5,25 +5,62 @@ on:
     tags:
       - 'v*'
 
-permissions:
-  id-token: write
-  contents: read
-
 jobs:
-  publish:
+  # Build and pack without OIDC permissions so build tools cannot mint tokens
+  build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # full history to check the tag against main
+
+      # Reject tags on unmerged commits; only commits on main may be published
+      - name: Check that the tag is on main
+        run: git merge-base --is-ancestor HEAD refs/remotes/origin/main
+
+      # npm publish reads the version from package.json, so reject any tag that
+      # does not match the package version
+      - name: Check that the tag matches the package version
+        run: jq -e --arg tag "$GITHUB_REF_NAME" '"v" + .version == $tag' package.json > /dev/null
 
       - name: Install wasm-pack
-        run: cargo install wasm-pack
+        run: cargo install --locked wasm-pack --version 0.15.1
 
       - uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: '26'
           cache: 'npm'
-          registry-url: 'https://registry.npmjs.org'
 
       - run: npm ci
       - run: npm run build
-      - run: npm publish
+      - run: npm pack
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package
+          path: 'darkbio-crypto-*.tgz'
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # required for OIDC token exchange
+    # npm accepts OIDC tokens only from this environment, so older commits that
+    # predate the main branch check cannot publish
+    environment: npm
+
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          registry-url: 'https://registry.npmjs.org'
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: package
+
+      - run: npm publish ./darkbio-crypto-*.tgz
