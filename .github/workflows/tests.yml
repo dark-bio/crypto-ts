@@ -1,10 +1,16 @@
 name: tests
 
+# Builds the TypeScript and WebAssembly package and runs its tests in Chromium.
+# It also checks types, formatting and Rust lints.
 on:
   push:
     branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -15,7 +21,7 @@ jobs:
       - name: Install wasm-pack
         run: cargo install --locked wasm-pack --version 0.15.1
 
-      - name: Setup Node.js
+      - name: Set up Node.js
         uses: actions/setup-node@v7
         with:
           node-version: '26'
@@ -43,14 +49,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: cargo clippy --manifest-path crates/wasm/Cargo.toml -- -D warnings
+
+      - name: Run clippy
+        run: cargo clippy --manifest-path crates/wasm/Cargo.toml -- -D warnings
 
   format:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
 
-      - name: Setup Node.js
+      - name: Set up Node.js
         uses: actions/setup-node@v7
         with:
           node-version: '26'
@@ -73,7 +81,7 @@ jobs:
       - name: Install wasm-pack
         run: cargo install --locked wasm-pack --version 0.15.1
 
-      - name: Setup Node.js
+      - name: Set up Node.js
         uses: actions/setup-node@v7
         with:
           node-version: '26'
