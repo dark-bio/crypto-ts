@@ -1,6 +1,6 @@
 {
   "name": "@darkbio/crypto",
-  "version": "0.21.6",
+  "version": "0.21.7",
   "author": "Péter Szilágyi <peter@dark.bio>",
   "description": "Cryptography primitives and wrappers",
   "repository": {
@@ -30,7 +30,7 @@
     "check": "node node_modules/typescript/bin/tsc --noEmit"
   },
   "dependencies": {
-    "cborg": "^6.1.2"
+    "cborg": "^6.2.1"
   },
   "devDependencies": {
     "@typescript/typescript6": "^6.0.2",

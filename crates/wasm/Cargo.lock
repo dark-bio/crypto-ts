@@ -181,9 +181,9 @@ dependencies = [
 
 [[package]]
 name = "darkbio-crypto"
-version = "0.21.5"
+version = "0.21.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4685d18f0a066036b31ae7fcc24c35ec3677c8e840848c99b1de159fbe0165db"
+checksum = "f178f1a2fff740fd207f8a5c6204c468208e0d24c3346ea35359a499a645d236"
 dependencies = [
  "argon2",
  "base64",
@@ -207,9 +207,9 @@ dependencies = [
 
 [[package]]
 name = "darkbio-crypto-cbor-derive"
-version = "0.21.5"
+version = "0.21.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdb57462c3976af03edfd3571bbcbf9a61e176dc9351159d555ab1316501f5d1"
+checksum = "0871a9b4ba2e33742c45354b12908d3abf104f9d17aebac4893135136a7a6ece"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -218,7 +218,7 @@ dependencies = [
 
 [[package]]
 name = "darkbio-crypto-wasm"
-version = "0.21.6"
+version = "0.21.7"
 dependencies = [
  "darkbio-crypto",
  "js-sys",
