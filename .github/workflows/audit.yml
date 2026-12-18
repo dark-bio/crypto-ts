@@ -2,7 +2,8 @@ name: audit
 
 # Checks the locked Rust and npm dependencies against the advisory databases
 # and their licenses against the allowlist. It also lists the updates that
-# have been out for at least 3 days.
+# have been out for at least 3 days, including those that need a newer Rust
+# or a new requirement. Our own packages are listed at any age.
 on:
   push:
     branches: [ "main" ]
@@ -36,15 +37,25 @@ jobs:
       - &npm-lock
         name: Check that package-lock.json matches package.json
         run: |
-          # npm ci --dry-run checks the tree, not the lockfile's manifest copy
-          # or missing package versions, so verify both directly
+          # npm ci --dry-run checks the tree, not the lockfile's manifest copy,
+          # missing package versions or tarballs that disagree with them, so
+          # verify all three directly
           jq -es '
             def manifest: {name, version} +
               ({dependencies, devDependencies, optionalDependencies, peerDependencies, peerDependenciesMeta}
                | with_entries(.value //= {}));
+
+            # npm audits the declared version but installs the resolved tarball,
+            # so the two must name the same release
+            def tarball:
+              (.value.name // (.key | split("node_modules/")[-1])) as $name
+              | ($name | split("/")[-1]) as $base
+              | "https://registry.npmjs.org/\($name)/-/\($base)-\(.value.version).tgz";
             (.[0] | manifest) == (.[1].packages[""] | manifest) and
               all(.[1].packages | to_entries[] | select(.key != "" and .value.link != true);
-                (.value.version | type == "string" and length > 0) or error("Missing version for " + .key))
+                ((.value.version | type == "string" and length > 0) or error("Missing version for " + .key)) and
+                ((.value | has("resolved") | not) or .value.resolved == tarball
+                  or error("Unexpected tarball for " + .key)))
           ' package.json package-lock.json > /dev/null
           npm ci --dry-run --ignore-scripts --no-audit > /dev/null
 
@@ -147,7 +158,7 @@ jobs:
 
       - *npm-lock
 
-      - name: List the changes cargo update would make
+      - name: List the available crate updates
         working-directory: crates/wasm
         shell: bash # enables pipefail so pipeline failures stop the step
         run: |
@@ -158,6 +169,13 @@ jobs:
             echo "::error::Cargo 1.100 or later is required (found $version)"
             exit 1
           fi
+
+          # Take the cutoff before Cargo runs, so a release older than it has
+          # also passed Cargo's waiting period. Plan updates that need a newer
+          # Rust as well, since rust-version is raised to what they need.
+          min_age=$((3 * 86400))
+          cutoff=$(jq -n --argjson min_age "$min_age" 'now | floor - $min_age')
+          export CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=allow
 
           # Update only third-party registry crates so darkbio-* stays locked.
           # Right after a release, Cargo would reject it as too recent.
@@ -180,43 +198,101 @@ jobs:
               "$RUNNER_TEMP/package-update" >> "$plan"
           done
 
-          # Convert each "Updating" or "Downgrading" line into an entry (Cargo
-          # downgrades yanked versions and versions within the waiting period).
-          # Skip darkbio-* crates, which are updated on release without waiting.
-          # Lines may end with a trailing note such as "(available: v2.0.0)".
-          pattern='^[[:space:]]*(Updating|Downgrading) ([^ ]+) v([^ ]+) -> v([^ ]+)( \(.*\))?$'
-          version_pattern='^[0-9][0-9A-Za-z.+_-]*$'
-          while IFS= read -r line; do
-            [[ $line =~ $pattern ]] || continue
-            name=${BASH_REMATCH[2]} from=${BASH_REMATCH[3]} to=${BASH_REMATCH[4]}
-            [[ $name != darkbio-* ]] || continue
-            if [[ ! $name =~ ^[0-9A-Za-z][0-9A-Za-z_-]{0,213}$ || ! $from =~ $version_pattern || ! $to =~ $version_pattern ]]; then
-              echo "::error::Unexpected update line from Cargo" >&2
+          # Collect the locked versions to look up in the index, grouped by
+          # crate. They are the plan's changes, every darkbio-* crate, and every
+          # direct dependency, found by package ID so renamed ones count. A
+          # direct dependency from anywhere but crates.io fails the step, so a
+          # new kind of source gets a deliberate decision.
+          crates="$RUNNER_TEMP/crates"
+          jq -r --rawfile plan "$plan" '
+            .workspace_members as $members
+            | ([.resolve.nodes[] | select(.id | IN($members[])) | .dependencies[]] - $members) as $direct
+            | [.packages[]
+               | if .source == "registry+https://github.com/rust-lang/crates.io-index" then
+                   select((.name | startswith("darkbio-")) or (.id | IN($direct[])))
+                 else
+                   select(.id | IN($direct[]))
+                   | "::error::Unsupported dependency source for \(.id)\n" | halt_error(1)
+                 end
+               | {name, from: .version, latest: true}] as $checks
+
+            # Parse each "Updating" or "Downgrading" line of the plan, then merge
+            # the lookups of each crate by locked version. Cargo downgrades yanked
+            # versions and versions within the waiting period, and a line may
+            # end with a note such as "(available: v2.0.0)".
+            | [$plan | split("\n")[]
+               | capture("^\\s*(?:Updating|Downgrading) (?<name>\\S+) " +
+                         "v(?<from>\\S+) -> v(?<to>\\S+)(?: \\(.*\\))?$")
+               | select(.name | startswith("darkbio-") | not)]
+            | . + $checks | group_by(.name)[]
+            | "\(.[0].name) \(group_by(.from) | map(add) | tojson)"
+          ' "$RUNNER_TEMP/cargo-metadata.json" > "$crates"
+
+          while read -r name changes; do
+            if [[ ! $name =~ ^[0-9A-Za-z][0-9A-Za-z_-]{0,213}$ ]]; then
+              echo "::error::Unexpected crate name from Cargo" >&2
               exit 1
             fi
 
-            # Look up the target version's publish time in the crates.io sparse
-            # index, where the path depends on the crate name's length and prefix
+            # Read the crate's releases from the crates.io sparse index, where
+            # the path depends on the crate name's length and prefix
             key=$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')
             case ${#key} in
               1|2) prefix=${#key} ;;
               3)   prefix=3/${key:0:1} ;;
               *)   prefix=${key:0:2}/${key:2:2} ;;
             esac
-            curl -fsSL --retry 3 "https://index.crates.io/$prefix/$key" | jq -ces --arg name "$name" --arg from "$from" --arg to "$to" '
-              map(select(.vers == $to)) | select(length == 1) | .[0].pubtime | select(fromdateiso8601)
-              | {ecosystem: "cargo", name: $name, from: $from, to: $to, published: .}
-            ' || { echo "::error::Could not read the publish time of $name $to" >&2; exit 1; }
-          done < "$plan" > "$RUNNER_TEMP/updates.jsonl"
+            curl -fsSL --retry 3 "https://index.crates.io/$prefix/$key" |
+            jq -Rnc --arg name "$name" --argjson changes "$changes" \
+              --argjson cutoff "$cutoff" --argjson min_age "$min_age" '
+              # Parse a version into its numbers and whether it is stable, so a
+              # release ranks above its prereleases. Build metadata is ignored.
+              def version:
+                "(?:0|[1-9][0-9]*)" as $n
+                | "(?:\($n)|[0-9]*[A-Za-z-][0-9A-Za-z-]*)" as $id
+                | (capture("\\A(?<core>\($n)\\.\($n)\\.\($n))(?<pre>-\($id)(?:\\.\($id))*)?" +
+                           "(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?\\z")
+                   // error("Invalid version \(.)"))
+                | (.core | split(".") | map(tonumber)) + [.pre == null];
 
-      - name: List the changes npm update would make
+              # Validate every release in the index, then pick the newest stable
+              # one that is not yanked. Third-party releases must also predate
+              # the cutoff.
+              [inputs | fromjson
+               | {vers, pubtime, yanked, key: (.vers | version), time: (.pubtime | fromdateiso8601)}
+               | if (.time | todateiso8601) != .pubtime then error("Invalid pubtime \(.pubtime)") else . end
+              ] as $index
+              | if $index == [] then error("Empty index") else . end
+              | ($name | startswith("darkbio-")) as $own
+              | ($index | map(select(.key[3] and .yanked == false and ($own or .time <= $cutoff)))
+                 | max_by(.key)) as $latest
+
+              # List the target of the plan. For a checked version, also list the
+              # newest release when it is above where the plan leaves the version.
+              | $changes[] | .from as $from | .to as $to
+              | ($from | version) as $locked
+              | ($index | map(select(.vers == $to))) as $planned
+              | if $to and ($planned | length) != 1 then error("Expected one release for \($to)") else . end
+              | ($planned[0].key // $locked) as $base
+              | ($planned[], (select(.latest and $latest.key > $base) | $latest))
+
+              # Cargo resolves after the cutoff, so check the age against the
+              # current time
+              | if .time > now - (if $own then 0 else $min_age end) then error("Too recent: \(.vers)") else . end
+              | {ecosystem: "cargo", name: $name, from: $from, to: .vers, published: .pubtime}
+            ' || { echo "::error::Could not read updates for $name" >&2; exit 1; }
+          done < "$crates" > "$RUNNER_TEMP/updates.jsonl"
+
+      - name: List the available npm updates
         shell: bash # enables pipefail so pipeline failures stop the step
         run: |
           # npm before 11.10 silently ignores min-release-age in .npmrc and
-          # would report updates that are too recent
+          # would report updates that are too recent. npm before 11.17 also
+          # ignores the exemption for our own packages, so a fresh release of
+          # one would fail the update.
           version=$(npm --version)
-          if [[ ! $version =~ ^([0-9]+)\.([0-9]+)\. ]] || (( BASH_REMATCH[1] < 11 || (BASH_REMATCH[1] == 11 && BASH_REMATCH[2] < 10) )); then
-            echo "::error::npm 11.10 or later is required (found $version)"
+          if [[ ! $version =~ ^([0-9]+)\.([0-9]+)\. ]] || (( BASH_REMATCH[1] < 11 || (BASH_REMATCH[1] == 11 && BASH_REMATCH[2] < 17) )); then
+            echo "::error::npm 11.17 or later is required (found $version)"
             exit 1
           fi
 
@@ -230,19 +306,22 @@ jobs:
             npm ci --dry-run --ignore-scripts --no-audit > /dev/null
           )
 
-          # Diff the lockfiles, verify publish times against the 3-day waiting
-          # period, and write eligible npm updates to npm-updates.jsonl
+          # List our own newer releases, the plan's changes and the releases of
+          # direct dependencies outside their ranges, checking third-party
+          # publish times against the 3-day waiting period
           node - "$plan/package-lock.json" "$(command -v npm)" > "$plan/npm-updates.jsonl" <<'JS'
           const {execFileSync} = require('node:child_process');
           const {readFileSync, realpathSync} = require('node:fs');
           const {createRequire} = require('node:module');
-          const semver = createRequire(realpathSync(process.argv[3]))('semver');
+          const npm = createRequire(realpathSync(process.argv[3]));
+          const semver = npm('semver');
+          const npa = npm('npm-package-arg');
           const cutoff = Date.now() - 3 * 86_400_000;
           const timestamp = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
 
           // Group installed paths by package name, including npm aliases
-          function packages(file) {
-            const entries = Object.entries(JSON.parse(readFileSync(file)).packages)
+          function packages(lock) {
+            const entries = Object.entries(lock.packages)
               .filter(([path, pkg]) => path && pkg.link !== true);
             for (const [path, {version}] of entries) {
               if (typeof version !== 'string' || !version.length) throw new Error(`Missing version for ${path}`);
@@ -250,8 +329,69 @@ jobs:
             return Map.groupBy(entries, ([path, pkg]) =>
               pkg.name ?? path.split('node_modules/').at(-1));
           }
-          const before = packages('package-lock.json');
-          for (const [name, planned] of packages(process.argv[2])) {
+
+          // Read the given registry fields of one package
+          function view(name, ...fields) {
+            return JSON.parse(execFileSync('npm', ['view', '--json', '--', name, ...fields], {maxBuffer: Infinity}));
+          }
+
+          // Fail on a malformed publish time, or on one later than the limit
+          function checkTime(name, to, published, limit = Infinity) {
+            const date = Date.parse(published);
+            if (typeof published !== 'string' || !timestamp.test(published) || !(date <= limit)) {
+              throw new Error(`Invalid or too recent publish time for ${name} ${to}: ${published}`);
+            }
+            return date;
+          }
+
+          // Our own packages skip both the waiting period and the manifest's
+          // range, so list every locked version behind their latest release
+          const lock = JSON.parse(readFileSync('package-lock.json'));
+          const before = packages(lock);
+          for (const [name, entries] of before) {
+            if (!name.startsWith('@darkbio/')) continue;
+            const {'dist-tags.latest': to, time} = view(name, 'dist-tags.latest', 'time');
+            if (!semver.valid(to)) throw new Error(`Invalid latest for ${name}: ${to}`);
+            const published = time?.[to];
+            checkTime(name, to, published);
+            for (const [, {version: from}] of entries) {
+              if (semver.gt(to, from)) {
+                console.log(JSON.stringify({ecosystem: 'npm', name, from, to, published}));
+              }
+            }
+          }
+
+          // npm update stays inside the manifest's ranges, so list releases
+          // outside them separately, for third-party direct dependencies only
+          const {dependencies, devDependencies, optionalDependencies} = JSON.parse(readFileSync('package.json'));
+          for (const [key, spec] of Object.entries({...devDependencies, ...dependencies, ...optionalDependencies})) {
+            const dep = npa.resolve(key, spec);
+            const {name, rawSpec: range} = dep.subSpec ?? dep;
+            if (!semver.validRange(range)) throw new Error(`Unsupported dependency: ${key}@${spec}`);
+            if (name.startsWith('@darkbio/')) continue;
+
+            // Pick the highest stable release past the waiting period, capped
+            // at the registry's latest tag
+            const {version: from} = lock.packages[`node_modules/${key}`];
+            const {'dist-tags.latest': latest, versions, time} = view(name, 'dist-tags.latest', 'versions', 'time');
+            if (!semver.valid(latest) || !Array.isArray(versions) || !versions.includes(latest)) {
+              throw new Error(`Invalid versions or latest for ${name}`);
+            }
+            const eligible = versions.filter(version => {
+              if (!semver.valid(version)) throw new Error(`Invalid version for ${name}: ${version}`);
+              const date = checkTime(name, version, time?.[version]);
+              return date <= cutoff && !semver.prerelease(version);
+            });
+            const to = semver.maxSatisfying(eligible, `<=${latest}`);
+            if (to && semver.gt(to, from) && !semver.satisfies(to, range)) {
+              console.log(JSON.stringify({ecosystem: 'npm', name, from, to, published: time[to]}));
+            }
+          }
+
+          // Compare third-party packages against the update plan
+          const plan = JSON.parse(readFileSync(process.argv[2]));
+          for (const [name, planned] of packages(plan)) {
+            if (name.startsWith('@darkbio/')) continue;
             const entries = before.get(name) ?? [];
             const after = new Map(planned);
             const changes = [];
@@ -289,14 +429,8 @@ jobs:
               if (!locked.has(version)) targets.add(version);
             }
             if (!targets.size) continue;
-            const times = JSON.parse(execFileSync('npm', ['view', '--json', '--', name, 'time'], {maxBuffer: Infinity}));
-            for (const to of targets) {
-              const published = times[to];
-              if (typeof published !== 'string' || !timestamp.test(published) || !(Date.parse(published) <= cutoff)) {
-                throw new Error(`Invalid or too recent publish time for ${name} ${to}: ${published}`);
-              }
-            }
-            if (name.startsWith('@darkbio/')) continue;
+            const times = view(name, 'time');
+            for (const to of targets) checkTime(name, to, times[to], cutoff);
             for (const [from, to] of changes) {
               console.log(JSON.stringify({ecosystem: 'npm', name, from, to, published: times[to]}));
             }
